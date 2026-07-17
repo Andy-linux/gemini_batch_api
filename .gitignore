@@ -1,0 +1,35 @@
+# Python 缓存与本地环境
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+env/
+
+# Jupyter 临时文件
+.ipynb_checkpoints/
+
+# 大规模运行产物
+cut/
+Gemini/jsonl/
+Gemini/output/
+
+# 结果目录中仅保留可复用脚本
+Gemini/results/*
+!Gemini/results/*.py
+
+# 输入数据保留在本地；映射配置和清单可进入 Git
+input/*
+!input/.gitkeep
+!input/README.md
+!input/*.json
+!input/*.yaml
+!input/*.yml
+
+# 历史运行遗留目录
+$LOCAL_OUTPUT_DIR/
+/'Gemini/
+
+# Windows 保留名遗留文件
+/nul
