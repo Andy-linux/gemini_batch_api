@@ -1,0 +1,29 @@
+{
+  "generated_at": "2026-07-17T03:31:08.549094+00:00",
+  "source_path": "D:\\workspace\\2.5数据收集\\gallery二次探索\\out\\gallery_first2_r2_delivery_snapshot_20260716\\first2_r2_delivery_snapshot.csv",
+  "output_path": "D:\\workspace\\gemini_batch_api\\input\\gallery_first2_r2_delivery_snapshot_20260716_mapped.csv",
+  "source_sha256": "0274fd90cab825a4f4d5d329fbc9e4f648314d0a4e66743d1759d1683f9360e7",
+  "output_sha256": "87bb58b647e0c7656cf5686b3b2f94c8fd4b6b3776b0248f5c81607dee70f1e2",
+  "row_count": 3126259,
+  "columns": [
+    "custom_id",
+    "post_id",
+    "image_name",
+    "image_index",
+    "url"
+  ],
+  "domain_counts": {
+    "channel-data.example-media.test": 172402,
+    "mediapicks-fvck.example-media.test": 5064,
+    "gallery-bondage-bukkake-lesbian-shemale.example-media.test": 118309,
+    "gallery-model.example-media.test": 407,
+    "data.example-media.test": 2830077
+  },
+  "image_bucket_map": {
+    "data.example-media.test": "gs://demo-batch-bucket/media",
+    "channel-data.example-media.test": "gs://demo-batch-bucket/media-channel-data",
+    "mediapicks-fvck.example-media.test": "gs://demo-batch-bucket/fvck",
+    "gallery-bondage-bukkake-lesbian-shemale.example-media.test": "gs://demo-batch-bucket/gallery-bbls",
+    "gallery-model.example-media.test": "gs://demo-batch-bucket/gallery-model"
+  }
+}

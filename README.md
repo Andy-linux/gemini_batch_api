@@ -60,7 +60,22 @@ custom_id,url
 20,https://example.com/images/20.webp
 ```
 
-> `url` 的 path 部分（`/images/19.webp`）会被拼接到 `IMAGE_BUCKET` 前缀后，构成 `gs://your-bucket/your-prefix/images/19.webp`。请确保路径对应关系正确。
+单桶模式下，`url` 的 path 部分会拼接到 `image_bucket`。多来源模式可向
+`WorkflowManager` 传入 `image_bucket_map`，按每行 URL hostname 选择不同的
+GCS 桶/前缀；`url` 也可以直接是完整 `gs://` URI。
+
+```python
+IMAGE_BUCKET_MAP = {
+    "source-a.example.com": "gs://your-bucket/prefix-a",
+    "source-b.example.com": "gs://your-bucket/prefix-b",
+}
+
+manager = WorkflowManager(
+    task_name="watermark_detect",
+    image_bucket_map=IMAGE_BUCKET_MAP,
+    run_id="run_001",
+)
+```
 
 **3. GCP 环境**
 
@@ -88,26 +103,34 @@ RUN_ID       = "run_001"            # 用于隔离不同批次
 PROJECT_ID   = "your-gcp-project"
 LOCATION     = "global"
 MODEL_ID     = "gemini-2.5-flash-lite"
-IMAGE_BUCKET = "your-bucket/your-prefix"
+IMAGE_BUCKET_MAP = {
+    "source-a.example.com": "gs://your-bucket/prefix-a",
+    "source-b.example.com": "gs://your-bucket/prefix-b",
+}
 INPUT_CSV    = "csv/to_process.csv"
 ```
 
 ### Step 2 — 生成 JSONL
 
 ```python
-df = pd.read_csv(INPUT_CSV)
-jsonl_files = manager.generate(df)
+jsonl_files = manager.generate_from_csv(
+    INPUT_CSV,
+    batch_size=200000,
+    chunksize=100000,
+)
 ```
 
-生成到 `Gemini/jsonl/{TASK_NAME}/{RUN_ID}/`，每文件最多 100,000 条请求。
+大型 CSV 会分块读取并流式写入，不会把全部请求堆积在内存中。生成到
+`Gemini/jsonl/{TASK_NAME}/{RUN_ID}/`；如果目录中已存在同名请求文件，
+程序会拒绝覆盖并要求更换 `RUN_ID`。
 
 ### Step 3 — 提交任务
 
 ```bash
 python Gemini/submit_batch_job.py \
-    --input_path Gemini/jsonl/watermark_detect/run_001 \
-    --output_gcs gs://your-bucket/output/watermark_detect/run_001 \
-    --staging_gcs gs://your-bucket/input/watermark_detect/run_001 \
+    --input Gemini/jsonl/watermark_detect/run_001 \
+    --output_bucket gs://your-bucket/output/watermark_detect/run_001 \
+    --staging_bucket gs://your-bucket/input/watermark_detect/run_001 \
     --model gemini-2.5-flash-lite \
     --project your-gcp-project \
     --location global
@@ -117,6 +140,7 @@ python Gemini/submit_batch_job.py \
 
 ```bash
 python Gemini/monitor_batch_jobs.py \
+    --list \
     --project your-gcp-project \
     --location global
 ```
@@ -125,8 +149,8 @@ python Gemini/monitor_batch_jobs.py \
 
 ```bash
 python Gemini/download_results.py \
-    --gcs_path gs://your-bucket/output/watermark_detect/run_001 \
-    --local_dir Gemini/output/watermark_detect/run_001
+    --bucket gs://your-bucket/output/watermark_detect/run_001 \
+    --output_dir Gemini/output/watermark_detect/run_001
 ```
 
 ### Step 6 — 解析结果
