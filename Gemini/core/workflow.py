@@ -1,12 +1,14 @@
-import os
 import json
-import math
-import time
-import pandas as pd
-from typing import Optional, List, Dict, Any
+import os
 from importlib import import_module
+from typing import Any, Dict, Iterator, List, Optional, TextIO, Tuple
+from urllib.parse import urlparse
+
+import pandas as pd
+
 from ..tasks.base_task import BaseTask
-from .pricing import calculate_cost, format_cost
+from .pricing import calculate_cost
+
 
 class WorkflowManager:
     """
@@ -18,12 +20,29 @@ class WorkflowManager:
     def __init__(
         self,
         task_name: str,
-        image_bucket: str,  # 图片所在的 Bucket (支持 "bucket/prefix" 格式)
+        image_bucket: str = "",
         base_dir: str = "Gemini",
-        run_id: Optional[str] = None,  # 运行标识，用于隔离不同批次
-    ):
+        run_id: Optional[str] = None,
+        image_bucket_map: Optional[Dict[str, str]] = None,
+    ) -> None:
+        """初始化工作流管理器。
+
+        Args:
+            task_name: `Gemini/tasks` 下的任务模块名
+            image_bucket: 单桶模式的 GCS 桶或 `bucket/prefix`
+            base_dir: Gemini 本地工作目录
+            run_id: 运行标识，用于隔离不同批次
+            image_bucket_map: HTTP hostname 到 GCS `bucket/prefix` 的映射；
+                配置后会逐条请求选择图片前缀
+        """
         self.task_name = task_name
-        self.image_bucket_name, self.image_prefix = self._parse_gcs_path(image_bucket)
+        self.default_gcs_image_base = (
+            self._normalize_gcs_base(image_bucket) if image_bucket else ""
+        )
+        self.image_bucket_map = {
+            hostname.strip().lower(): self._normalize_gcs_base(gcs_path)
+            for hostname, gcs_path in (image_bucket_map or {}).items()
+        }
         self.base_dir = base_dir
         self.run_id = run_id
         
@@ -36,15 +55,83 @@ class WorkflowManager:
         else:
             self.jsonl_dir = os.path.join(base_dir, "jsonl", task_name)
 
-    def _parse_gcs_path(self, path: str):
-        """将 'gs://bucket/prefix' 解析为 ('bucket', 'prefix')"""
-        path = path.replace("gs://", "")
-        parts = path.split("/", 1)
+    def _parse_gcs_path(self, path: str) -> Tuple[str, str]:
+        """将 GCS 路径解析为 bucket 与 prefix。
+
+        Args:
+            path: `gs://bucket/prefix` 或 `bucket/prefix`
+
+        Returns:
+            `(bucket, prefix)` 元组
+        """
+        normalized = path.strip()
+        if normalized.startswith("gs://"):
+            normalized = normalized[5:]
+        normalized = normalized.strip("/")
+        if not normalized:
+            raise ValueError("GCS 路径不能为空")
+
+        parts = normalized.split("/", 1)
         bucket = parts[0]
         prefix = parts[1] if len(parts) > 1 else ""
-        # if prefix and not prefix.endswith("/"):
-        #     prefix += "/"
         return bucket, prefix
+
+    def _normalize_gcs_base(self, path: str) -> str:
+        """规范化 GCS 桶/前缀，并移除末尾斜杠。
+
+        Args:
+            path: `gs://bucket/prefix` 或 `bucket/prefix`
+
+        Returns:
+            `gs://bucket/prefix` 格式的路径
+        """
+        bucket, prefix = self._parse_gcs_path(path)
+        return f"gs://{bucket}/{prefix}".rstrip("/")
+
+    def _resolve_gcs_image_base(self, input_item: Dict[str, Any]) -> str:
+        """为单条输入解析应使用的 GCS 桶/前缀。
+
+        Args:
+            input_item: Task `prepare_inputs()` 生成的单条输入
+
+        Returns:
+            传给 Task `make_request_parts()` 的 GCS 基础路径
+
+        Raises:
+            ValueError: URL 缺失、完整 GCS URI 无效或 hostname 未配置
+        """
+        url = str(input_item.get("url", "")).strip()
+        if not url:
+            raise ValueError(
+                f"输入缺少图片 URL，custom_id={input_item.get('custom_id', '')}"
+            )
+
+        parsed = urlparse(url)
+
+        # 完整 GCS URI 的对象前缀已包含在 parsed.path 中。这里只返回桶，
+        # 由现有 Task 按 `gcs_base + url_path` 拼回原 URI。
+        if parsed.scheme == "gs":
+            if not parsed.netloc:
+                raise ValueError(f"无效的 GCS 图片 URI: {url}")
+            return f"gs://{parsed.netloc}"
+
+        if self.image_bucket_map:
+            hostname = (parsed.hostname or "").lower()
+            if hostname not in self.image_bucket_map:
+                display_host = hostname or url
+                raise ValueError(
+                    f"未配置图片域名映射: {display_host}，"
+                    f"custom_id={input_item.get('custom_id', '')}"
+                )
+            return self.image_bucket_map[hostname]
+
+        if self.default_gcs_image_base:
+            return self.default_gcs_image_base
+
+        raise ValueError(
+            "未配置 image_bucket/image_bucket_map，且输入不是完整 gs:// URI: "
+            f"{url}"
+        )
 
     def _load_task(self, task_name: str) -> BaseTask:
         """根据任务名动态加载 Task 类"""
@@ -56,62 +143,183 @@ class WorkflowManager:
         except (ImportError, AttributeError) as e:
             raise ValueError(f"无法加载任务 '{task_name}': {e}")
 
-    def generate(self, input_df: pd.DataFrame, batch_size: int = 100000) -> List[str]:
+    def _build_request(self, item: Dict[str, Any]) -> Dict[str, Any]:
+        """将单条 Task 输入构建成 Batch API 请求。
+
+        Args:
+            item: Task `prepare_inputs()` 生成的单条输入
+
+        Returns:
+            可直接序列化为 JSONL 的请求字典
         """
-        生成 Batch API 所需的 JSONL 请求文件。
-        """
-        print(f"正在为任务 '{type(self.task).__name__}' 生成请求...")
-        
+        gcs_image_base = self._resolve_gcs_image_base(item)
+        parts = self.task.make_request_parts(item, gcs_image_base)
+        return {
+            "custom_id": str(item["custom_id"]),
+            "request": {
+                "contents": [{"role": "user", "parts": parts}],
+                "systemInstruction": {
+                    "parts": [{"text": self.task.get_system_instruction()}]
+                },
+                "generationConfig": self.task.get_generation_config(),
+                "safetySettings": [
+                    {
+                        "category": "HARM_CATEGORY_HATE_SPEECH",
+                        "threshold": "OFF",
+                    },
+                    {
+                        "category": "HARM_CATEGORY_DANGEROUS_CONTENT",
+                        "threshold": "OFF",
+                    },
+                    {
+                        "category": "HARM_CATEGORY_SEXUALLY_EXPLICIT",
+                        "threshold": "OFF",
+                    },
+                    {
+                        "category": "HARM_CATEGORY_HARASSMENT",
+                        "threshold": "OFF",
+                    },
+                ],
+            },
+        }
+
+    def _iter_requests(
+        self,
+        input_frames: Iterator[pd.DataFrame],
+    ) -> Iterator[Dict[str, Any]]:
+        """按 DataFrame 分块逐条生成请求，避免堆积在内存中。"""
+        for input_df in input_frames:
+            filtered_df = self.task.input_filter(input_df)
+            for item in self.task.prepare_inputs(filtered_df):
+                if "custom_id" not in item:
+                    continue
+                yield self._build_request(item)
+
+    def _assert_output_is_available(self) -> None:
+        """确认当前 RUN_ID 下没有会被覆盖的请求文件。"""
         os.makedirs(self.jsonl_dir, exist_ok=True)
-        input_df = self.task.input_filter(input_df)
-        
-        requests = []
-        gcs_image_base = f"gs://{self.image_bucket_name}/{self.image_prefix}"
-        
-        for item in self.task.prepare_inputs(input_df):
-            if 'custom_id' not in item:
-                continue
-                
-            parts = self.task.make_request_parts(item, gcs_image_base)
-            req = {
-                "custom_id": str(item['custom_id']),
-                "request": {
-                    "contents": [{"role": "user", "parts": parts}],
-                    "systemInstruction": {"parts": [{"text": self.task.get_system_instruction()}]},
-                    "generationConfig": self.task.get_generation_config(),
-                    "safetySettings": [
-                        {"category": "HARM_CATEGORY_HATE_SPEECH", "threshold": "OFF"},
-                        {"category": "HARM_CATEGORY_DANGEROUS_CONTENT", "threshold": "OFF"},
-                        {"category": "HARM_CATEGORY_SEXUALLY_EXPLICIT", "threshold": "OFF"},
-                        {"category": "HARM_CATEGORY_HARASSMENT", "threshold": "OFF"}
-                    ]
-                }
-            }
-            requests.append(req)
-            
-        if not requests:
+        pattern_prefix = f"{type(self.task).__name__}_batch_"
+        existing_files = [
+            filename
+            for filename in os.listdir(self.jsonl_dir)
+            if filename.startswith(pattern_prefix) and filename.endswith(".jsonl")
+        ]
+        if existing_files:
+            raise FileExistsError(
+                f"JSONL 目录已有 {len(existing_files)} 个请求文件，"
+                f"为避免覆盖请更换 RUN_ID: {self.jsonl_dir}"
+            )
+
+    def _write_request_files(
+        self,
+        requests: Iterator[Dict[str, Any]],
+        batch_size: int,
+    ) -> List[str]:
+        """流式写入编号 JSONL 文件。
+
+        Args:
+            requests: 请求字典迭代器
+            batch_size: 每个 JSONL 的最大请求数
+
+        Returns:
+            已生成 JSONL 文件路径
+        """
+        if batch_size <= 0:
+            raise ValueError("batch_size 必须大于 0")
+
+        generated_files: List[str] = []
+        current_file: Optional[TextIO] = None
+        current_count = 0
+        batch_index = 0
+
+        try:
+            for request in requests:
+                if current_file is None or current_count >= batch_size:
+                    if current_file is not None:
+                        current_file.close()
+                        print(
+                            f"已生成: {generated_files[-1]} "
+                            f"({current_count} reqs)"
+                        )
+
+                    batch_index += 1
+                    filename = (
+                        f"{type(self.task).__name__}_batch_{batch_index:03d}.jsonl"
+                    )
+                    filepath = os.path.join(self.jsonl_dir, filename)
+                    current_file = open(filepath, "x", encoding="utf-8")
+                    generated_files.append(filepath)
+                    current_count = 0
+
+                current_file.write(
+                    json.dumps(request, ensure_ascii=False) + "\n"
+                )
+                current_count += 1
+
+            if current_file is not None:
+                current_file.close()
+                current_file = None
+                print(
+                    f"已生成: {generated_files[-1]} ({current_count} reqs)"
+                )
+        except Exception:
+            if current_file is not None:
+                current_file.close()
+            for filepath in generated_files:
+                try:
+                    os.remove(filepath)
+                except FileNotFoundError:
+                    pass
+            raise
+
+        if not generated_files:
             print("警告: 没有生成任何请求。")
-            return []
-            
-        num_batches = math.ceil(len(requests) / batch_size)
-        generated_files = []
-        
-        for i in range(num_batches):
-            start = i * batch_size
-            end = min((i + 1) * batch_size, len(requests))
-            batch_reqs = requests[start:end]
-            
-            filename = f"{type(self.task).__name__}_batch_{i + 1:03d}.jsonl"
-            filepath = os.path.join(self.jsonl_dir, filename)
-            
-            with open(filepath, 'w', encoding='utf-8') as f:
-                for req in batch_reqs:
-                    f.write(json.dumps(req, ensure_ascii=False) + '\n')
-            
-            print(f"已生成: {filepath} ({len(batch_reqs)} reqs)")
-            generated_files.append(filepath)
-            
+
         return generated_files
+
+    def _generate_from_frames(
+        self,
+        input_frames: Iterator[pd.DataFrame],
+        batch_size: int,
+    ) -> List[str]:
+        """从 DataFrame 迭代器流式生成请求文件。"""
+        print(f"正在为任务 '{type(self.task).__name__}' 生成请求...")
+        self._assert_output_is_available()
+        requests = self._iter_requests(input_frames)
+        return self._write_request_files(requests, batch_size)
+
+    def generate(self, input_df: pd.DataFrame, batch_size: int = 100000) -> List[str]:
+        """从内存 DataFrame 生成 Batch API JSONL。
+
+        Args:
+            input_df: 符合任务输入规范的 DataFrame
+            batch_size: 每个 JSONL 的最大请求数
+
+        Returns:
+            已生成 JSONL 文件路径
+        """
+        return self._generate_from_frames(iter([input_df]), batch_size)
+
+    def generate_from_csv(
+        self,
+        input_csv: str,
+        batch_size: int = 100000,
+        chunksize: int = 100000,
+    ) -> List[str]:
+        """分块读取大型 CSV 并流式生成 Batch API JSONL。
+
+        Args:
+            input_csv: 输入 CSV 路径
+            batch_size: 每个 JSONL 的最大请求数
+            chunksize: pandas 每次读取的 CSV 行数
+
+        Returns:
+            已生成 JSONL 文件路径
+        """
+        if chunksize <= 0:
+            raise ValueError("chunksize 必须大于 0")
+        input_frames = pd.read_csv(input_csv, chunksize=chunksize)
+        return self._generate_from_frames(iter(input_frames), batch_size)
 
     def parse_results(self, local_output_dir: str) -> pd.DataFrame:
         """
