@@ -1,29 +1,83 @@
 import argparse
-import os
 import glob
-import time
+import os
 import random
+import time
+from typing import Optional
+
 from google.cloud import storage
+from google.cloud.storage.retry import DEFAULT_RETRY
 from google import genai
 from google.genai.types import CreateBatchJobConfig, JobState, HttpOptions
 
-def upload_to_gcs(bucket_name, source_file_name, destination_blob_name):
-    """将文件上传到GCS存储桶"""
+
+def upload_to_gcs(
+    bucket_name: str,
+    source_file_name: str,
+    destination_blob_name: str,
+    request_timeout: float = 600.0,
+    retry_deadline: float = 3600.0,
+    chunk_size_mb: int = 8,
+) -> Optional[str]:
+    """将文件可靠地上传到GCS存储桶。
+
+    Args:
+        bucket_name: GCS存储桶名称
+        source_file_name: 本地源文件路径
+        destination_blob_name: GCS对象名称
+        request_timeout: 单次网络请求的连接和读取超时秒数
+        retry_deadline: 整个上传重试过程允许的最长秒数
+        chunk_size_mb: 可恢复上传的分块大小（MiB）
+
+    Returns:
+        上传成功或远端已有完整对象时返回GCS URI，否则返回None
+    """
+    if request_timeout <= 0:
+        raise ValueError("request_timeout必须大于0")
+    if retry_deadline <= 0:
+        raise ValueError("retry_deadline必须大于0")
+    if chunk_size_mb <= 0:
+        raise ValueError("chunk_size_mb必须大于0")
+
     try:
         storage_client = storage.Client()
         bucket = storage_client.bucket(bucket_name)
         blob = bucket.blob(destination_blob_name)
+        blob.chunk_size = chunk_size_mb * 1024 * 1024
+        retry_policy = DEFAULT_RETRY.with_timeout(retry_deadline)
+        gcs_uri = f"gs://{bucket_name}/{destination_blob_name}"
+        local_size = os.path.getsize(source_file_name)
 
-        print(f"正在上传 {source_file_name} 到 gs://{bucket_name}/{destination_blob_name}...")
-        blob.upload_from_filename(source_file_name)
+        if blob.exists(timeout=request_timeout, retry=retry_policy):
+            blob.reload(timeout=request_timeout, retry=retry_policy)
+            if blob.size == local_size:
+                print(f"远端已有同名完整文件，跳过上传: {gcs_uri}", flush=True)
+                return gcs_uri
+            print(
+                f"远端同名文件大小不一致，将重新上传: "
+                f"本地 {local_size} 字节，远端 {blob.size} 字节。",
+                flush=True,
+            )
 
-        print(f"文件 {source_file_name} 已上传到 gs://{bucket_name}/{destination_blob_name}。")
-        return f"gs://{bucket_name}/{destination_blob_name}"
+        print(
+            f"正在上传 {source_file_name} 到 {gcs_uri} "
+            f"(分块 {chunk_size_mb} MiB，上传重试截止 {retry_deadline:.0f} 秒)...",
+            flush=True,
+        )
+        blob.upload_from_filename(
+            source_file_name,
+            timeout=request_timeout,
+            retry=retry_policy,
+        )
+
+        print(f"文件 {source_file_name} 已上传到 {gcs_uri}。", flush=True)
+        return gcs_uri
     except Exception as e:
-        print(f"上传 {source_file_name} 时出错: {e}")
+        print(f"上传 {source_file_name} 时出错: {e}", flush=True)
         return None
 
-def is_retryable_error(error):
+
+def is_retryable_error(error: Exception) -> bool:
     """判断错误是否值得重试"""
     error_str = str(error).lower()
     retryable_patterns = [
@@ -41,15 +95,15 @@ def is_retryable_error(error):
 
 
 def submit_batch_job(
-    project_id,
-    location,
-    model_id,
-    input_uri,
-    output_uri_prefix,
-    job_display_name=None,
-    max_retries=5,
-    base_delay=2
-):
+    project_id: str,
+    location: str,
+    model_id: str,
+    input_uri: str,
+    output_uri_prefix: str,
+    job_display_name: Optional[str] = None,
+    max_retries: int = 5,
+    base_delay: float = 2,
+) -> Optional[object]:
     """向Vertex AI提交批量预测任务，支持自动重试"""
     # 初始化 Google Gen AI Client (使用 Vertex AI 后端)
     # 需要设置 GOOGLE_GENAI_USE_VERTEXAI 环境变量或在构造函数中指定
@@ -117,6 +171,24 @@ def main():
     parser.add_argument("--model","-m", default="gemini-1.5-pro-002", help="模型ID (例如: gemini-1.5-pro-002)")
     parser.add_argument("--project","-p", help="Google Cloud项目ID (如果在环境中配置则可选)")
     parser.add_argument("--location","-l", default="us-central1", help="Google Cloud区域")
+    parser.add_argument(
+        "--upload_timeout",
+        type=float,
+        default=600.0,
+        help="GCS上传单次请求超时秒数（默认: 600）",
+    )
+    parser.add_argument(
+        "--upload_retry_deadline",
+        type=float,
+        default=3600.0,
+        help="GCS上传整体重试截止秒数（默认: 3600）",
+    )
+    parser.add_argument(
+        "--upload_chunk_size_mb",
+        type=int,
+        default=8,
+        help="GCS可恢复上传分块大小MiB（默认: 8）",
+    )
 
     args = parser.parse_args()
 
@@ -159,7 +231,14 @@ def main():
         destination_blob_name = f"{staging_prefix}{file_name}"
         
         # 1. 上传到GCS
-        gcs_uri = upload_to_gcs(staging_bucket_name, file_path, destination_blob_name)
+        gcs_uri = upload_to_gcs(
+            staging_bucket_name,
+            file_path,
+            destination_blob_name,
+            request_timeout=args.upload_timeout,
+            retry_deadline=args.upload_retry_deadline,
+            chunk_size_mb=args.upload_chunk_size_mb,
+        )
         
         if gcs_uri:
             # 2. 提交批量任务

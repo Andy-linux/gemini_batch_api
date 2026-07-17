@@ -22,6 +22,10 @@ def test_notebook_uses_multi_bucket_mapping_and_chunked_generation() -> None:
         "manager.generate_from_csv(",
         "batch_size=BATCH_SIZE",
         "chunksize=CSV_CHUNK_SIZE",
+        "!python -u Gemini/submit_batch_job.py",
+        "--upload_timeout 600",
+        "--upload_retry_deadline 3600",
+        "--upload_chunk_size_mb 8",
     ]
 
     for fragment in expected_fragments:
